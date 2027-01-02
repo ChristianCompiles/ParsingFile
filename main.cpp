@@ -7,6 +7,9 @@
 #include <thread>
 #include <filesystem>
 #include <ranges>
+#include <sys/mman.h>
+#include <fcntl.h>
+#include <err.h>
 
 void create_test_file(const long int num_bytes)
 {
@@ -44,7 +47,8 @@ void naive_parse(const std::string file_name, std::vector<int>& map)
     std::ifstream is(file_name);
     if (!is)
     {
-        std::cerr << "Could not open " << file_name << '\n';   
+        std::cerr << "Could not open " << file_name << '\n';  
+        return; 
     }
         char ch;
         while (is.get(ch))
@@ -62,6 +66,32 @@ void naive_parse(const std::string file_name, std::vector<int>& map)
         }
 }
 
+
+void mmap_sub_parse(char* addr, std::vector<int> &map, const int pos, const int length_of_section)
+{
+
+    char* start = addr + pos;
+
+    char ch;
+
+    for (int i{0}; i < length_of_section; ++i){
+
+        ch = *(start+i);
+
+        if (std::isspace(static_cast<unsigned char>(ch)))
+                continue; 
+
+        int ch_as_int = static_cast<int> (ch);
+        
+        //std::cout << ch << std::endl;
+        int index =  ch_as_int - 65;
+        //std::cout << "index: " << index << std::endl;
+        if (index > ((90-65)+1))
+            std::cout << "ERROR: " << index << std::endl;
+        map.at(index)++;
+    }
+}
+
 void sub_parse(const std::string file_name, std::vector<int> &map, const int pos, const int length_of_section)
 {
     std::ifstream is(file_name);
@@ -73,6 +103,7 @@ void sub_parse(const std::string file_name, std::vector<int> &map, const int pos
     if (!is)
     {
         std::cerr << "Could not open " << file_name << '\n';   
+        return;
     }
         char ch;
         int loop_count{0};
@@ -127,7 +158,44 @@ void compare_maps(const std::vector<int> & map_1, const std::vector<int> & map_2
     }
 }
 
-void parse_1(const std::string file_name, std::vector<int>& map)
+void mmap_parse(const std::string file_name, std::vector<int>& map)
+{
+    std::uintmax_t file_size = std::filesystem::file_size(file_name);
+    unsigned int num_threads = std::thread::hardware_concurrency();
+    int stride = file_size / num_threads;
+    int remainder = file_size % num_threads;
+
+    std::vector<std::vector<int>> maps(num_threads, std::vector<int>(26));
+
+    int fd = open(file_name.c_str(), O_RDONLY);
+    if (fd == -1)
+        {err(EXIT_FAILURE, "open");
+        return;}
+
+    char* addr = static_cast<char *> (mmap(NULL, file_size, PROT_READ, MAP_PRIVATE, fd, 0));
+    
+    if (addr == MAP_FAILED)
+        err(EXIT_FAILURE, "mmap");
+    {
+        std::vector<std::jthread> threads;
+        
+        //std::cout <<  "num threads: " << num_threads << std::endl;
+
+        for (int i{0}; i < num_threads; ++i)
+        {
+            //std::cout << "thread: " << i << " fired off\n";
+            if (i == (num_threads -1))
+                threads.emplace_back(mmap_sub_parse, addr, std::ref(maps[i]), (i*stride), stride + remainder);
+            else
+                threads.emplace_back(mmap_sub_parse, addr, std::ref(maps[i]), i*stride, stride);
+        }   
+    }
+
+    
+    map = join_maps(maps);
+}
+
+void mt_parse(const std::string file_name, std::vector<int>& map)
 {
     std::uintmax_t file_size = std::filesystem::file_size(file_name);
     unsigned int num_threads = std::thread::hardware_concurrency();
@@ -157,43 +225,53 @@ void parse_1(const std::string file_name, std::vector<int>& map)
     map = join_maps(maps);
 }
 
-void parsing_wrapper(const std::string file_name, std::vector<int>&map, void (parser(const std::string, std::vector<int>&map))){
-    std::cout << "Parsing stats:\n";
+const int64_t parsing_wrapper(const std::string file_name, std::vector<int>&map, void (parser(const std::string, std::vector<int>&map))){
     auto start = std::chrono::steady_clock::now();
     parser(file_name, map);
     auto end = std::chrono::steady_clock::now();
 
-    auto duration = std::chrono::duration_cast<std::chrono::microseconds>(end - start);
-    std::cout << duration.count() << "muS\n" << duration.count() / 1'000'000.0f << "s" << std::endl;
+    auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end - start);
+    //std::cout << duration.count() << "muS\n" << duration.count() / 1'000'000.0f << "s" << std::endl;
+    return duration.count();
+}
+
+void pretty_print(const std::string function_name, const uint16_t duration )
+{
+    std::cout << function_name << ": " << duration << "ms" << std::endl;
 }
 
 int main()
 {
     std::vector<int> map1((90-65)+1);
     std::vector<int> map2((90-65)+1);
+    std::vector<int> map3((90-65)+1);
 
     //unsigned int num_threads = std::thread::hardware_concurrency();
     //std::cout << "num threads: " << num_threads << std::endl;
 
     //std::cout << __cplusplus << std::endl;
 
-    create_test_file(100'000'000);
-
-    //auto start = std::chrono::steady_clock::now();
-
-    // 3. Calculate duration (can use nanoseconds, microseconds, milliseconds, or seconds)
+    //create_test_file(3'000'000'000);
     
-    //naive_parse("output.txt", map1);
-    parsing_wrapper("output.txt", map1, parse_1);
-    parsing_wrapper("output.txt", map2, naive_parse);
+    float baseline = parsing_wrapper("output.txt", map2, naive_parse);
+    float mt_time = parsing_wrapper("output.txt", map1, mt_parse);
+    float mmap_time = parsing_wrapper("output.txt", map3, mmap_parse);
+
     compare_maps(map1, map2);
+    compare_maps(map2, map3);
+    compare_maps(map1, map3);
 
-    
-    //auto end = std::chrono::steady_clock::now();
-    //auto duration = std::chrono::duration_cast<std::chrono::microseconds>(end - start);
 
-    display_map(map1);
-    //std::cout << duration.count() << "muS\n" << duration.count() / 1'000'000.0f << "s" << std::endl;
+    std::cout << "Test file size: " << std::filesystem::file_size("output.txt") << std::endl;
+    pretty_print("baseline", baseline);
+    pretty_print("multithreaded", mt_time);
+    pretty_print("mmap mt", mmap_time);
+
+    // std::cout << "Multithreaded vs baseline:" << baseline/mt_time << std::endl;
+    // std::cout << "mmap multithreaded vs baseline"
+    // std::cout << "\nSpeed Up: " << (abs(t2-t1)/t2)*100 << "%\n";
+
+    //display_map(map1);
     return 0;
 
 }
